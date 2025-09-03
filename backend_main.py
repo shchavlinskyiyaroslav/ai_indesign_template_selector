@@ -1,11 +1,14 @@
 import json
 from typing import List
+import requests
+from io import BytesIO
 
 import cv2
 import numpy as np
 import openai
 import uvicorn
 from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException
+from pydantic import BaseModel
 import os
 
 from sqlalchemy.orm import Session
@@ -16,6 +19,14 @@ from db import get_db, TemplateModel, Template
 app = FastAPI()
 
 TEMPLATE_DIR = "./templates"
+
+# New Pydantic models for the updated request
+class SelectTemplateRequest(BaseModel):
+    text_data: str
+    image_urls: List[str]
+    name: str
+    email: str
+    address: str
 
 def build_extraction_prompt(fields: list, input_text: str) -> str:
     """
@@ -36,6 +47,8 @@ def build_extraction_prompt(fields: list, input_text: str) -> str:
         Fields to extract:
         {field_list}
         
+
+        
         Output the result as a valid JSON object like this:
         {json_template}
         
@@ -44,6 +57,23 @@ def build_extraction_prompt(fields: list, input_text: str) -> str:
         --- End Input ---
         """
     return prompt.strip()
+
+def download_image_from_url(url: str) -> np.ndarray:
+    """Download image from URL and convert to numpy array for OpenCV processing"""
+    try:
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+        
+        # Convert response content to numpy array
+        file_bytes = np.asarray(bytearray(response.content), dtype=np.uint8)
+        img_np = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+        
+        if img_np is None:
+            raise ValueError("Failed to decode image")
+            
+        return img_np
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to download image from {url}: {str(e)}")
 
 openai_client = openai.OpenAI(api_key=os.getenv("OPENAI_KEY"))
 clip = ClipImageClassifier()
@@ -89,20 +119,15 @@ async def upload_template(
 
 @app.post("/select-template/")
 async def select_template(
-        text_file: UploadFile = File(...),
-        images: List[UploadFile] = File(...),
-        name: str = Form(...),
-        email: str = Form(...),
-        address: str = Form(...),
+        request: SelectTemplateRequest,
         db: Session = Depends(get_db)
    ):
     try:
-        content = await text_file.read()
-        decoded = content.decode("utf-8")
-        text_chars = len(decoded)
+        text_data = request.text_data
+        text_chars = len(text_data)
         text_fields = 4 if text_chars > 0 else 3 # for name, description field ( if exists ) , email, address
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read text file: {e}")
+        raise HTTPException(status_code=400, detail=f"Failed to process text data: {e}")
 
     results = []
     property_images = 0
@@ -114,35 +139,50 @@ async def select_template(
     logos = 0
     logo_images = []
 
-    # classifying images that user uploads
-    for img in images:
-        # Load image bytes into memory
-        content = await img.read()
-        file_bytes = np.asarray(bytearray(content), dtype=np.uint8)
-        img_np = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+    # classifying images from URLs that user provides
+    for i, image_url in enumerate(request.image_urls):
+        try:
+            # Download and process image from URL
+            img_np = download_image_from_url(image_url)
 
-        # Classify using CLIP
-        label, score = clip.classify(img_np)
+            # Classify using CLIP
+            label, score = clip.classify(img_np)
 
-        if clip.is_logo_related(label): logos += 1; logo_images.append(img.filename)
-        if clip.is_person_related(label): realtor_photos += 1; realtor_images_list.append(img.filename)
-        if clip.is_house_related(label): property_images += 1; property_images_list.append(img.filename)
+            if clip.is_logo_related(label): 
+                logos += 1
+                logo_images.append(image_url)
+            if clip.is_person_related(label): 
+                realtor_photos += 1
+                realtor_images_list.append(image_url)
+            if clip.is_house_related(label): 
+                property_images += 1
+                property_images_list.append(image_url)
 
-        results.append({
-            "filename": img.filename,
-            "label": label,
-            "score": round(score, 4),
-            "category": (
-                "house" if clip.is_house_related(label) else
-                "logo" if clip.is_logo_related(label) else
-                "person" if clip.is_person_related(label) else
-                "other"
-            )
-        })
+            results.append({
+                "url": image_url,
+                "label": label,
+                "score": round(score, 4),
+                "category": (
+                    "house" if clip.is_house_related(label) else
+                    "logo" if clip.is_logo_related(label) else
+                    "person" if clip.is_person_related(label) else
+                    "other"
+                )
+            })
+        except Exception as e:
+            # Log error but continue processing other images
+            print(f"Error processing image {image_url}: {e}")
+            results.append({
+                "url": image_url,
+                "label": "error",
+                "score": 0.0,
+                "category": "error"
+            })
+
     # images cannot be generated. Text can be ( for example, headers, titles, etc ). So we need to check whether no.
     # of images are close
 
-    image_count = len(images)
+    image_count = len(request.image_urls)
 
     all_templates = db.query(TemplateModel).all()
 
@@ -166,8 +206,6 @@ async def select_template(
 
     best_match = sorted_templates[penalties.index(min(penalties))]
 
-
-
     # Currently, all images of property are assigned randomly. We can decide whether intelligent image assignment is
     # necessary later. All images of logo and realtor is put into proper fields
 
@@ -178,19 +216,19 @@ async def select_template(
            model="gpt-4o-mini",
            messages=[{"role": "user", "content": build_extraction_prompt(
                best_match.data["text_fields"],
-               decoded
+               text_data
            )}],
            temperature=0.3,
        )
        gpt_result = completion.choices[0].message.content.strip()
        assigned_fields = json.loads(gpt_result)
-       # injecting remaining fields
+       # injecting remaining fields with URLs instead of filenames
        assigned_fields = {**assigned_fields, **dict(zip(best_match.data["property_images"],property_images_list)),
                           **dict(zip(best_match.data["logos"],logo_images)),
                           **dict(zip([best_match.data['realtor']['photo']],realtor_images_list)),
-           best_match.data['realtor']['name']: name,
-                          best_match.data['realtor']['email']: email,
-                          best_match.data['realtor']['address']: address,
+           best_match.data['realtor']['name']: request.name,
+                          best_match.data['realtor']['email']: request.email,
+                          best_match.data['realtor']['address']: request.address,
                           "template_name": best_match.name
                           }
 
